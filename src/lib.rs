@@ -5,15 +5,14 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Re-export of [aws_config::Region] for convenience
+pub use aws_config::Region;
+use aws_sdk_dynamodb::error::SdkError;
+use aws_sdk_dynamodb::operation::delete_item::DeleteItemError;
+use aws_sdk_dynamodb::operation::get_item::GetItemError;
+use aws_sdk_dynamodb::operation::put_item::PutItemError;
+use aws_sdk_dynamodb::types::AttributeValue;
 use maplit::hashmap;
-/// Re-export of [rusuto_core::Region] for convenience
-pub use rusoto_core::Region;
-use rusoto_core::RusotoError;
-#[cfg(feature = "sts")]
-use rusoto_credential::{AutoRefreshingProvider, CredentialsError};
-use rusoto_dynamodb::*;
-#[cfg(feature = "sts")]
-use rusoto_sts::WebIdentityProvider;
 use uuid::Uuid;
 
 /// A lock that has been successfully acquired
@@ -194,13 +193,8 @@ impl LockItem {
 }
 
 /// Error returned by the [`DynamoDbLockClient`] API.
-#[derive(thiserror::Error, Debug, PartialEq)]
+#[derive(thiserror::Error, Debug)]
 pub enum DynamoError {
-    #[cfg(feature = "sts")]
-    /// Error of the underlying authentication mechanism
-    #[error("Failed to authenticate: {0}")]
-    AuthenticationError(CredentialsError),
-
     /// Error caused by the DynamoDB table not being created.
     #[error("Dynamo table not found")]
     TableNotFound,
@@ -238,26 +232,26 @@ pub enum DynamoError {
     #[error("Maximum allowed provisioned throughput for the table exceeded")]
     ProvisionedThroughputExceeded,
 
-    /// Error caused by the [`DynamoDbClient::put_item`] request.
+    /// Error caused by the [`aws_sdk_dynamodb::Client::put_item`] request.
     #[error("Put item error: {0}")]
-    PutItemError(RusotoError<PutItemError>),
+    PutItemError(SdkError<PutItemError>),
 
-    /// Error caused by the [`DynamoDbClient::delete_item`] request.
+    /// Error caused by the [`aws_sdk_dynamodb::Client::delete_item`] request.
     #[error("Delete item error: {0}")]
-    DeleteItemError(#[from] RusotoError<DeleteItemError>),
+    DeleteItemError(#[from] SdkError<DeleteItemError>),
 
-    /// Error caused by the [`DynamoDbClient::get_item`] request.
+    /// Error caused by the [`aws_sdk_dynamodb::Client::get_item`] request.
     #[error("Get item error: {0}")]
-    GetItemError(RusotoError<GetItemError>),
+    GetItemError(SdkError<GetItemError>),
 }
 
-impl From<RusotoError<PutItemError>> for DynamoError {
-    fn from(error: RusotoError<PutItemError>) -> Self {
-        match error {
-            RusotoError::Service(PutItemError::ConditionalCheckFailed(_)) => {
+impl From<SdkError<PutItemError>> for DynamoError {
+    fn from(error: SdkError<PutItemError>) -> Self {
+        match error.as_service_error() {
+            Some(PutItemError::ConditionalCheckFailedException(_)) => {
                 DynamoError::ConditionalCheckFailed
             }
-            RusotoError::Service(PutItemError::ProvisionedThroughputExceeded(_)) => {
+            Some(PutItemError::ProvisionedThroughputExceededException(_)) => {
                 DynamoError::ProvisionedThroughputExceeded
             }
             _ => DynamoError::PutItemError(error),
@@ -265,18 +259,11 @@ impl From<RusotoError<PutItemError>> for DynamoError {
     }
 }
 
-#[cfg(feature = "sts")]
-impl From<CredentialsError> for DynamoError {
-    fn from(error: CredentialsError) -> Self {
-        DynamoError::AuthenticationError(error)
-    }
-}
-
-impl From<RusotoError<GetItemError>> for DynamoError {
-    fn from(error: RusotoError<GetItemError>) -> Self {
-        match error {
-            RusotoError::Service(GetItemError::ResourceNotFound(_)) => DynamoError::TableNotFound,
-            RusotoError::Service(GetItemError::ProvisionedThroughputExceeded(_)) => {
+impl From<SdkError<GetItemError>> for DynamoError {
+    fn from(error: SdkError<GetItemError>) -> Self {
+        match error.as_service_error() {
+            Some(GetItemError::ResourceNotFoundException(_)) => DynamoError::TableNotFound,
+            Some(GetItemError::ProvisionedThroughputExceededException(_)) => {
                 DynamoError::ProvisionedThroughputExceeded
             }
             _ => DynamoError::GetItemError(error),
@@ -335,26 +322,21 @@ mod vars {
  * Provides a simple library for using DynamoDB's consistent read/write feature to use it for
  * managing distributed locks.
  *
- * ```rust
+ * ```rust,no_run
  * use dynamodb_lock::{DynamoDbLockClient, Region};
- *
- * let lock = DynamoDbLockClient::for_region(Region::UsEast2);
+ * # async fn example() {
+ * let lock = DynamoDbLockClient::for_region(Region::new("us-east-2")).await;
+ * # }
  * ```
  */
 pub struct DynamoDbLockClient {
-    client: DynamoDbClient,
+    client: aws_sdk_dynamodb::Client,
     opts: DynamoDbOptions,
 }
 
 impl std::fmt::Debug for DynamoDbLockClient {
     fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> Result<(), std::fmt::Error> {
         write!(fmt, "DynamoDbLockClient")
-    }
-}
-
-impl Default for DynamoDbLockClient {
-    fn default() -> Self {
-        Self::for_region(Region::UsEast1)
     }
 }
 
@@ -378,13 +360,23 @@ impl LockClient for DynamoDbLockClient {
 }
 
 impl DynamoDbLockClient {
-    /// construct a new DynamoDbLockClient for the given region
-    pub fn for_region(region: Region) -> Self {
-        Self::new(DynamoDbClient::new(region), DynamoDbOptions::default())
+    /// Construct a new DynamoDbLockClient for the given region.
+    ///
+    /// Credentials are resolved with the standard AWS default provider chain
+    /// (environment, profile, web identity, ECS/EC2 metadata, ...).
+    pub async fn for_region(region: Region) -> Self {
+        let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .region(region)
+            .load()
+            .await;
+        Self::new(
+            aws_sdk_dynamodb::Client::new(&config),
+            DynamoDbOptions::default(),
+        )
     }
 
-    /// Provide the given DynamoDbLockClient with a fully custom [rusoto_dynamodb::DynamoDbClient]
-    pub fn with_client(mut self, client: DynamoDbClient) -> Self {
+    /// Provide the given DynamoDbLockClient with a fully custom [aws_sdk_dynamodb::Client]
+    pub fn with_client(mut self, client: aws_sdk_dynamodb::Client) -> Self {
         self.client = client;
         self
     }
@@ -396,7 +388,7 @@ impl DynamoDbLockClient {
     }
 
     /// Creates new DynamoDB lock client
-    fn new(client: DynamoDbClient, opts: DynamoDbOptions) -> Self {
+    fn new(client: aws_sdk_dynamodb::Client, opts: DynamoDbOptions) -> Self {
         Self { client, opts }
     }
 
@@ -455,19 +447,21 @@ impl DynamoDbLockClient {
     pub async fn get_lock(&self) -> Result<Option<LockItem>, DynamoError> {
         let output = self
             .client
-            .get_item(GetItemInput {
-                consistent_read: Some(true),
-                table_name: self.opts.table_name.clone(),
-                key: hashmap! {
-                    PARTITION_KEY_NAME.to_string() => attr(self.opts.partition_key_value.clone())
-                },
-                ..Default::default()
-            })
+            .get_item()
+            .consistent_read(true)
+            .table_name(self.opts.table_name.clone())
+            .set_key(Some(hashmap! {
+                PARTITION_KEY_NAME.to_string() => attr(self.opts.partition_key_value.clone())
+            }))
+            .send()
             .await?;
 
-        if let Some(item) = output.item {
+        if let Some(item) = output.item() {
             let lease_duration = {
-                match item.get(LEASE_DURATION).and_then(|v| v.s.clone()) {
+                match item
+                    .get(LEASE_DURATION)
+                    .and_then(|v| v.as_s().ok().cloned())
+                {
                     None => None,
                     Some(v) => Some(
                         v.parse::<u64>()
@@ -476,7 +470,7 @@ impl DynamoDbLockClient {
                 }
             };
 
-            let data = item.get(DATA).and_then(|r| r.s.clone());
+            let data = item.get(DATA).and_then(|r| r.as_s().ok().cloned());
 
             return Ok(Some(LockItem {
                 owner_name: get_string(item.get(OWNER_NAME))?,
@@ -552,14 +546,13 @@ impl DynamoDbLockClient {
         }
 
         self.client
-            .put_item(PutItemInput {
-                table_name: self.opts.table_name.clone(),
-                item,
-                condition_expression,
-                expression_attribute_names,
-                expression_attribute_values,
-                ..Default::default()
-            })
+            .put_item()
+            .table_name(self.opts.table_name.clone())
+            .set_item(Some(item))
+            .set_condition_expression(condition_expression)
+            .set_expression_attribute_names(expression_attribute_names)
+            .set_expression_attribute_values(expression_attribute_values)
+            .send()
             .await?;
 
         Ok(LockItem {
@@ -575,28 +568,34 @@ impl DynamoDbLockClient {
     }
 
     async fn delete_item(&self, rvn: &str, owner: &str) -> Result<bool, DynamoError> {
-        let result = self.client.delete_item(DeleteItemInput {
-            table_name: self.opts.table_name.clone(),
-            key: hashmap! {
+        let result = self
+            .client
+            .delete_item()
+            .table_name(self.opts.table_name.clone())
+            .set_key(Some(hashmap! {
                 PARTITION_KEY_NAME.to_string() => attr(self.opts.partition_key_value.clone())
-            },
-            condition_expression: Some(expressions::PK_EXISTS_AND_OWNER_RVN_MATCHES.to_string()),
-            expression_attribute_names: Some(hashmap! {
+            }))
+            .set_condition_expression(Some(
+                expressions::PK_EXISTS_AND_OWNER_RVN_MATCHES.to_string(),
+            ))
+            .set_expression_attribute_names(Some(hashmap! {
                 vars::PK_PATH.to_string() => PARTITION_KEY_NAME.to_string(),
                 vars::RVN_PATH.to_string() => RECORD_VERSION_NUMBER.to_string(),
                 vars::OWNER_NAME_PATH.to_string() => OWNER_NAME.to_string(),
-            }),
-            expression_attribute_values: Some(hashmap! {
+            }))
+            .set_expression_attribute_values(Some(hashmap! {
                 vars::RVN_VALUE.to_string() => attr(rvn),
                 vars::OWNER_NAME_VALUE.to_string() => attr(owner),
-            }),
-            ..Default::default()
-        });
+            }))
+            .send()
+            .await;
 
-        match result.await {
+        match result {
             Ok(_) => Ok(true),
-            Err(RusotoError::Service(DeleteItemError::ConditionalCheckFailed(_))) => Ok(false),
-            Err(e) => Err(DynamoError::DeleteItemError(e)),
+            Err(e) => match e.as_service_error() {
+                Some(DeleteItemError::ConditionalCheckFailedException(_)) => Ok(false),
+                _ => Err(DynamoError::DeleteItemError(e)),
+            },
         }
     }
 }
@@ -619,22 +618,16 @@ fn now_millis() -> u128 {
 
 /// Converts Rust String into DynamoDB string AttributeValue
 fn attr<T: ToString>(s: T) -> AttributeValue {
-    AttributeValue {
-        s: Some(s.to_string()),
-        ..Default::default()
-    }
+    AttributeValue::S(s.to_string())
 }
 
 fn num_attr<T: ToString>(s: T) -> AttributeValue {
-    AttributeValue {
-        n: Some(s.to_string()),
-        ..Default::default()
-    }
+    AttributeValue::N(s.to_string())
 }
 
 fn get_string(attr: Option<&AttributeValue>) -> Result<String, DynamoError> {
     Ok(attr
-        .and_then(|r| r.s.as_ref())
+        .and_then(|r| r.as_s().ok())
         .ok_or(DynamoError::InvalidItemSchema)?
         .clone())
 }
@@ -767,12 +760,6 @@ impl<'a> AcquireLockState<'a> {
     }
 }
 
-#[cfg(feature = "sts")]
-fn get_web_identity_provider() -> Result<AutoRefreshingProvider<WebIdentityProvider>, DynamoError> {
-    let provider = WebIdentityProvider::from_k8s_env();
-    Ok(AutoRefreshingProvider::new(provider)?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -781,21 +768,33 @@ mod tests {
 
     #[test]
     fn lock_options_default_test() {
-        std::env::set_var(dynamo_lock_options::DYNAMO_LOCK_TABLE_NAME, "some_table");
-        std::env::set_var(dynamo_lock_options::DYNAMO_LOCK_OWNER_NAME, "some_owner");
-        std::env::set_var(
-            dynamo_lock_options::DYNAMO_LOCK_PARTITION_KEY_VALUE,
-            "some_pk",
-        );
-        std::env::set_var(dynamo_lock_options::DYNAMO_LOCK_LEASE_DURATION, "40");
-        std::env::set_var(
-            dynamo_lock_options::DYNAMO_LOCK_REFRESH_PERIOD_MILLIS,
-            "2000",
-        );
-        std::env::set_var(
-            dynamo_lock_options::DYNAMO_LOCK_ADDITIONAL_TIME_TO_WAIT_MILLIS,
-            "3000",
-        );
+        // SAFETY: test-only environment mutation; these variables are read only by this test module.
+        unsafe { std::env::set_var(dynamo_lock_options::DYNAMO_LOCK_TABLE_NAME, "some_table") };
+        // SAFETY: test-only environment mutation; these variables are read only by this test module.
+        unsafe { std::env::set_var(dynamo_lock_options::DYNAMO_LOCK_OWNER_NAME, "some_owner") };
+        // SAFETY: test-only environment mutation; these variables are read only by this test module.
+        unsafe {
+            std::env::set_var(
+                dynamo_lock_options::DYNAMO_LOCK_PARTITION_KEY_VALUE,
+                "some_pk",
+            )
+        };
+        // SAFETY: test-only environment mutation; these variables are read only by this test module.
+        unsafe { std::env::set_var(dynamo_lock_options::DYNAMO_LOCK_LEASE_DURATION, "40") };
+        // SAFETY: test-only environment mutation; these variables are read only by this test module.
+        unsafe {
+            std::env::set_var(
+                dynamo_lock_options::DYNAMO_LOCK_REFRESH_PERIOD_MILLIS,
+                "2000",
+            )
+        };
+        // SAFETY: test-only environment mutation; these variables are read only by this test module.
+        unsafe {
+            std::env::set_var(
+                dynamo_lock_options::DYNAMO_LOCK_ADDITIONAL_TIME_TO_WAIT_MILLIS,
+                "3000",
+            )
+        };
 
         let options = DynamoDbOptions::default();
 
@@ -838,21 +837,33 @@ mod tests {
 
     #[test]
     fn lock_options_mixed_test() {
-        std::env::set_var(dynamo_lock_options::DYNAMO_LOCK_TABLE_NAME, "some_table");
-        std::env::set_var(dynamo_lock_options::DYNAMO_LOCK_OWNER_NAME, "some_owner");
-        std::env::set_var(
-            dynamo_lock_options::DYNAMO_LOCK_PARTITION_KEY_VALUE,
-            "some_pk",
-        );
-        std::env::set_var(dynamo_lock_options::DYNAMO_LOCK_LEASE_DURATION, "40");
-        std::env::set_var(
-            dynamo_lock_options::DYNAMO_LOCK_REFRESH_PERIOD_MILLIS,
-            "2000",
-        );
-        std::env::set_var(
-            dynamo_lock_options::DYNAMO_LOCK_ADDITIONAL_TIME_TO_WAIT_MILLIS,
-            "3000",
-        );
+        // SAFETY: test-only environment mutation; these variables are read only by this test module.
+        unsafe { std::env::set_var(dynamo_lock_options::DYNAMO_LOCK_TABLE_NAME, "some_table") };
+        // SAFETY: test-only environment mutation; these variables are read only by this test module.
+        unsafe { std::env::set_var(dynamo_lock_options::DYNAMO_LOCK_OWNER_NAME, "some_owner") };
+        // SAFETY: test-only environment mutation; these variables are read only by this test module.
+        unsafe {
+            std::env::set_var(
+                dynamo_lock_options::DYNAMO_LOCK_PARTITION_KEY_VALUE,
+                "some_pk",
+            )
+        };
+        // SAFETY: test-only environment mutation; these variables are read only by this test module.
+        unsafe { std::env::set_var(dynamo_lock_options::DYNAMO_LOCK_LEASE_DURATION, "40") };
+        // SAFETY: test-only environment mutation; these variables are read only by this test module.
+        unsafe {
+            std::env::set_var(
+                dynamo_lock_options::DYNAMO_LOCK_REFRESH_PERIOD_MILLIS,
+                "2000",
+            )
+        };
+        // SAFETY: test-only environment mutation; these variables are read only by this test module.
+        unsafe {
+            std::env::set_var(
+                dynamo_lock_options::DYNAMO_LOCK_ADDITIONAL_TIME_TO_WAIT_MILLIS,
+                "3000",
+            )
+        };
 
         let options = DynamoDbOptions::from_map(hashmap! {
             dynamo_lock_options::DYNAMO_LOCK_PARTITION_KEY_VALUE.to_string() => "overridden_key".to_string()
@@ -887,13 +898,9 @@ mod tests {
 
     #[test]
     fn test_lease_duration_attr() {
-        let n = num_attr(1);
-        assert!(n.n.is_some());
-        if let Some(num) = n.n {
-            assert_eq!(1, num.parse::<u64>().unwrap());
-        } else {
-            println!("attr {n:?}");
-            assert!(false);
+        match num_attr(1) {
+            AttributeValue::N(num) => assert_eq!(1, num.parse::<u64>().unwrap()),
+            n => panic!("attr {:?}", n),
         }
     }
 

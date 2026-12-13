@@ -3,9 +3,9 @@ use dynamodb_lock::*;
 #[tokio::main]
 async fn main() -> Result<(), DynamoError> {
     pretty_env_logger::init();
-    let region = Region::default();
+    let region = Region::new("us-east-1");
     // This will use the default options
-    let lock_client = DynamoDbLockClient::for_region(region);
+    let lock_client = DynamoDbLockClient::for_region(region).await;
 
     let lock_data = "Moe";
     let lock = lock_client

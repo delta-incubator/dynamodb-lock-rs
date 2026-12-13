@@ -12,9 +12,9 @@ production ready and battle tested through the
 ## Usage
 
 ```rust
-let region = dynamodb_lock::Region::default();
+let region = dynamodb_lock::Region::new("us-east-1");
 // This will use the default options
-let lock_client = dynamodb_lock::DynamoDbLockClient::for_region(region);
+let lock_client = dynamodb_lock::DynamoDbLockClient::for_region(region).await;
 
 let lock_data = "Moe";
 let lock = lock_client.try_acquire_lock(Some(lock_data)).await?.unwrap();

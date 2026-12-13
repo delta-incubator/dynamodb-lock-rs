@@ -1,37 +1,28 @@
 [package]
 name = "dynamodb_lock"
 description = "Distributed lock backed by Dynamodb"
-version = "0.6.1"
+version = "0.7.0"
 authors = [
     "Mykhailo Osypov <mykhailo.osypov@gmail.com>",
     "R Tyler Croy <rtyler@brokenco.de>",
 ]
-edition = "2018"
+edition = "2024"
 readme = "README.md"
 license = "Apache-2.0"
 homepage = "https://github.com/delta-incubator/dynamodb-lock-rs"
 
 [dependencies]
 async-trait = "0.1"
-thiserror = "1"
-log = "0"
+thiserror = "2"
 uuid = { version = "1.2", features = ["serde", "v4"] }
-
-# Waiting on fix for regression in 0.48:
-# https://github.com/rusoto/rusoto/issues/1980
-rusoto_core = { version = "0.47", default-features = false }
-rusoto_dynamodb = { version = "0.47", default-features = false }
-rusoto_credential = { version = "0.47", default-features = false, optional = true}
-rusoto_sts = { version ="0.47", default-features = false, optional = true }
 maplit = "1"
-tokio = { version = "1", features = ["fs", "macros", "rt", "io-util"] }
+tokio = { version = "1", features = ["fs", "macros", "rt", "rt-multi-thread", "io-util", "time"] }
+aws-config = { version = "1", features = ["behavior-version-latest"] }
+aws-sdk-dynamodb = "1"
 
 [dev-dependencies]
-pretty_env_logger = "0.5"
+pretty_env_logger = "0.6"
 
 [features]
 default = ["rustls"]
-sts = ["rusoto_sts",
-        "rusoto_credential"]
-native-tls = ["rusoto_core/native-tls", "rusoto_dynamodb/native-tls"]
-rustls = ["rusoto_core/rustls", "rusoto_dynamodb/rustls"]
+rustls = ["aws-config/rustls", "aws-sdk-dynamodb/rustls"]

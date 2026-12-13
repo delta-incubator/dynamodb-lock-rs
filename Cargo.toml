@@ -6,7 +6,7 @@ authors = [
     "Mykhailo Osypov <mykhailo.osypov@gmail.com>",
     "R Tyler Croy <rtyler@brokenco.de>",
 ]
-edition = "2018"
+edition = "2024"
 readme = "README.md"
 license = "Apache-2.0"
 homepage = "https://github.com/delta-incubator/dynamodb-lock-rs"

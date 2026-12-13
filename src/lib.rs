@@ -457,18 +457,7 @@ impl DynamoDbLockClient {
             .await?;
 
         if let Some(item) = output.item() {
-            let lease_duration = {
-                match item
-                    .get(LEASE_DURATION)
-                    .and_then(|v| v.as_s().ok().cloned())
-                {
-                    None => None,
-                    Some(v) => Some(
-                        v.parse::<u64>()
-                            .map_err(|_| DynamoError::InvalidItemSchema)?,
-                    ),
-                }
-            };
+            let lease_duration = parse_lease_duration(item)?;
 
             let data = item.get(DATA).and_then(|r| r.as_s().ok().cloned());
 
@@ -623,6 +612,19 @@ fn attr<T: ToString>(s: T) -> AttributeValue {
 
 fn num_attr<T: ToString>(s: T) -> AttributeValue {
     AttributeValue::N(s.to_string())
+}
+
+/// The lease duration is written as a DynamoDB number (`N`), so it must be read back as one.
+fn parse_lease_duration(
+    item: &HashMap<String, AttributeValue>,
+) -> Result<Option<u64>, DynamoError> {
+    match item.get(LEASE_DURATION).and_then(|v| v.as_n().ok()) {
+        None => Ok(None),
+        Some(v) => Ok(Some(
+            v.parse::<u64>()
+                .map_err(|_| DynamoError::InvalidItemSchema)?,
+        )),
+    }
 }
 
 fn get_string(attr: Option<&AttributeValue>) -> Result<String, DynamoError> {
@@ -902,6 +904,18 @@ mod tests {
             AttributeValue::N(num) => assert_eq!(1, num.parse::<u64>().unwrap()),
             n => panic!("attr {:?}", n),
         }
+    }
+
+    #[test]
+    fn test_parse_lease_duration_numeric() {
+        let item = HashMap::from([(LEASE_DURATION.to_string(), num_attr(42))]);
+        assert_eq!(Some(42), parse_lease_duration(&item).unwrap());
+    }
+
+    #[test]
+    fn test_parse_lease_duration_missing() {
+        let item = HashMap::new();
+        assert_eq!(None, parse_lease_duration(&item).unwrap());
     }
 
     #[test]
